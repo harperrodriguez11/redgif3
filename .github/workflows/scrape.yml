@@ -1,0 +1,168 @@
+name: scrape
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "add (new usernames + all known) | discover | seed"
+        default: "add"
+        type: choice
+        options: ["add", "discover", "seed"]
+      data_mode:
+        description: "append = resume existing data | fresh = rebuild file list"
+        type: choice
+        options: ["append", "fresh"]
+        default: "append"
+      seed:
+        description: "Usernames or profile URLs, comma-separated"
+        default: ""
+      target_creators:
+        description: "Creators to discover"
+        default: "5"
+      max_videos:
+        description: "Videos per creator (0 = all available)"
+        default: "0"
+      download_videos:
+        description: "Download videos"
+        type: choice
+        options: ["1", "0"]
+        default: "1"
+      download_thumbs:
+        description: "Download thumbnails"
+        type: choice
+        options: ["1", "0"]
+        default: "1"
+      clean_folders:
+        description: "Legacy folder cleanup disabled by default; only set if you intend deletion"
+        default: ""
+      reset_history:
+        description: "Forget creator history (1 = reset)"
+        type: choice
+        options: ["0", "1"]
+        default: "0"
+      chain:
+        description: "Automatic continuation counter; leave unchanged"
+        default: "0.0"
+
+permissions:
+  contents: read
+  actions: write
+
+# Serialize runs so an automatic continuation cannot overlap a manual run
+# and mutate the same checkpoint/artifact.
+concurrency:
+  group: redgifs-scrape-state
+  cancel-in-progress: false
+
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Install rclone and configure Mega
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+        run: |
+          set -euo pipefail
+          test -n "$RCLONE_CONF" || { echo "RCLONE_CONF secret is empty"; exit 1; }
+          curl -fsSL https://rclone.org/install.sh | sudo bash
+          mkdir -p ~/.config/rclone
+          printf '%s\n' "$RCLONE_CONF" > ~/.config/rclone/rclone.conf
+          chmod 600 ~/.config/rclone/rclone.conf
+          echo "MEGA_REMOTES=$(rclone listremotes | sed 's/:$//' | paste -sd, -)" >> "$GITHUB_ENV"
+          echo "MEGA_FOLDER=redgif" >> "$GITHUB_ENV"
+          echo "MEGA_LIMIT_GB=19.5" >> "$GITHUB_ENV"
+          echo "MEGA_MIN_FREE_GB=0.35" >> "$GITHUB_ENV"
+          rclone listremotes
+
+      - name: Restore latest scraper checkpoint
+        id: restore
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ID=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=redgif-checkpoint&per_page=100" \
+            --jq '[.artifacts[] | select(.expired | not)] | sort_by(.created_at) | last | .id // empty')
+          if [ -n "$ID" ]; then
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ID/zip" > "$RUNNER_TEMP/checkpoint.zip"
+            unzip -o "$RUNNER_TEMP/checkpoint.zip" redgif_data.xlsx redgif_state.sqlite || true
+            echo "Restored previous checkpoint artifact $ID"
+          else
+            echo "No previous checkpoint artifact. Starting new state."
+          fi
+
+      - name: Run scrape, download and verified Mega upload
+        id: scraper
+        timeout-minutes: 335
+        env:
+          MODE: ${{ inputs.mode }}
+          DATA_MODE: ${{ inputs.data_mode }}
+          SEED: ${{ inputs.seed }}
+          TARGET_CREATORS: ${{ inputs.target_creators }}
+          MAX_VIDEOS: ${{ inputs.max_videos }}
+          DOWNLOAD_VIDEOS: ${{ inputs.download_videos }}
+          DOWNLOAD_THUMBS: ${{ inputs.download_thumbs }}
+          RESET_HISTORY: ${{ inputs.reset_history }}
+          CLEAN_FOLDERS: ${{ inputs.clean_folders }}
+          MEGA_REMOTES: ${{ env.MEGA_REMOTES }}
+          MEGA_FOLDER: ${{ env.MEGA_FOLDER }}
+          MEGA_LIMIT_GB: ${{ env.MEGA_LIMIT_GB }}
+          MEGA_MIN_FREE_GB: ${{ env.MEGA_MIN_FREE_GB }}
+          DOWNLOAD_WORKERS: "20"
+          API_GAP: "2.5"
+          BATCH: "20"
+          RUN_MINUTES: "320"
+          CHAIN: ${{ inputs.chain }}
+        run: python scrape.py
+
+      - name: Upload durable checkpoint even after scraper error
+        id: checkpoint
+        if: always() && steps.restore.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: redgif-checkpoint
+          path: |
+            redgif_data.xlsx
+            redgif_state.sqlite
+          if-no-files-found: warn
+          retention-days: 90
+          overwrite: true
+
+      - name: Automatically continue unfinished work
+        if: ${{ !cancelled() && steps.restore.outcome == 'success' && steps.checkpoint.outcome == 'success' && steps.scraper.outputs.continue == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUTS: ${{ toJSON(inputs) }}
+          CHAIN: ${{ inputs.chain }}
+        run: |
+          set -euo pipefail
+          RUN=${CHAIN%%.*}; RUN=${RUN:-0}
+          CRASHES=0
+          case "$CHAIN" in *.*) CRASHES=${CHAIN#*.} ;; esac
+          # Retry failures are capped to avoid endless loops; normal unfinished work continues.
+          if [ "${{ steps.scraper.outcome }}" != "success" ]; then
+            CRASHES=$((CRASHES + 1))
+            if [ "$CRASHES" -gt 4 ]; then
+              echo "Recovery retry cap reached. Check logs and restart manually."
+              exit 0
+            fi
+            sleep $((60 * CRASHES))
+          else
+            CRASHES=0
+          fi
+          echo "$INPUTS" | jq --arg chain "$((RUN + 1)).$CRASHES" \
+            '.chain = $chain | .data_mode = "append" | .reset_history = "0"' |
+            gh workflow run "$GITHUB_WORKFLOW" --ref "$GITHUB_REF_NAME" --json

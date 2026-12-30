@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Resumable RedGifs scraper with parallel hash-sharded download/upload workers.
 
-Modes:
-  normal       scrape + download/upload (legacy single worker)
-  --prepare    scrape/list only; create shared workbook for matrix workers
-  --worker     download/upload this worker's deterministic shard
-  --merge      merge worker workbooks into prepared workbook and reconcile Mega
+  (no flag)   scrape + download/upload (single process)
+  --prepare   scrape/list only; write the shared workbook for matrix workers
+  --worker    download/upload this worker's deterministic shard
+  --merge     merge worker workbooks into the prepared one and reconcile Mega
 """
 import os, re, json, time, hashlib, sqlite3, subprocess, threading, sys
+from contextlib import contextmanager
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import requests
@@ -20,295 +20,525 @@ DB_FILE = os.getenv("STATE_FILE", "redgif_state.sqlite")
 DOWNLOAD_DIR = Path(os.getenv("DOWNLOAD_DIR", "downloads"))
 MEGA_REMOTES = [x.strip().rstrip(":") for x in os.getenv("MEGA_REMOTES", "").split(",") if x.strip()]
 MEGA_FOLDER = os.getenv("MEGA_FOLDER", "redgif").strip("/")
-SEED = list(dict.fromkeys(x.strip().strip("/").rsplit("/",1)[-1].lstrip("@")
-    for x in os.getenv("SEED","").split(",") if x.strip()))
-MODE = os.getenv("MODE", "add").lower()
-MAX_VIDEOS = max(0, int(os.getenv("MAX_VIDEOS", "0")))
+
+def username(text):
+    text = text.strip().split("?")[0].split("#")[0].strip("/")
+    return text.rsplit("/", 1)[-1].lstrip("@")
+
+SEED = list(dict.fromkeys(u for u in map(username, os.getenv("SEED", "").split(",")) if u))
+MODE = os.getenv("MODE", "add").lower()                  # add | discover | seed | resume
+DATA_MODE = os.getenv("DATA_MODE", "append").lower()     # append | fresh
+RESET_HISTORY = os.getenv("RESET_HISTORY", "0") == "1"
+TARGET_CREATORS = max(0, int(os.getenv("TARGET_CREATORS") or 5))
+MAX_VIDEOS = max(0, int(os.getenv("MAX_VIDEOS") or 0))
 DOWNLOAD_VIDEOS = os.getenv("DOWNLOAD_VIDEOS", "1") == "1"
 DOWNLOAD_THUMBS = os.getenv("DOWNLOAD_THUMBS", "1") == "1"
 WORKERS = min(20, max(1, int(os.getenv("DOWNLOAD_WORKERS", "8"))))
 BATCH = max(1, int(os.getenv("BATCH", "20")))
-RUN_MINUTES = float(os.getenv("RUN_MINUTES", "320"))
+RUN_MINUTES = float(os.getenv("RUN_MINUTES", "300"))
 WORKER_INDEX = int(os.getenv("WORKER_INDEX", "0"))
 WORKER_COUNT = max(1, int(os.getenv("WORKER_COUNT", "1")))
+MAX_ATTEMPTS = max(1, int(os.getenv("MAX_ATTEMPTS", "3")))
 START = time.monotonic()
-STOP = False
-COLS = ["File Name","Caption","Hashtags","creator_path","video_id","mega_account","Status"]
-CREATOR_COLS = ["username","status","videos","files_on_mega","first_added"]
+
+COLS = ["File Name", "Caption", "Hashtags", "creator_path", "video_id", "mega_account", "Status", "Attempts"]
+CREATOR_COLS = ["username", "status", "videos", "files_on_mega", "first_added"]
+SKIP = ("gone", "not found", "failed")
 rows, creators, url_cache = [], {}, {}
-lock = threading.RLock()
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36"
 
+SCHEMA = {
+    "creators": "username TEXT PRIMARY KEY,status TEXT,updated REAL",
+    "files": "filename TEXT PRIMARY KEY,video_id TEXT,creator TEXT,state TEXT,remote TEXT,size INTEGER,updated REAL",
+    "videos": "video_id TEXT PRIMARY KEY,creator TEXT,caption TEXT,hashtags TEXT",
+}
+
 def time_up():
-    global STOP
-    if time.monotonic()-START >= RUN_MINUTES*60: STOP=True
-    return STOP
+    return time.monotonic() - START >= RUN_MINUTES * 60
 
-def output(k,v):
-    p=os.getenv("GITHUB_OUTPUT")
+def output(k, v):
+    p = os.getenv("GITHUB_OUTPUT")
     if p:
-        with open(p,"a",encoding="utf-8") as f:f.write(f"{k}={v}\n")
+        with open(p, "a", encoding="utf-8") as f:
+            f.write(f"{k}={v}\n")
 
-def log(*a): print(*a,flush=True)
+def log(*a):
+    print(*a, flush=True)
+
+# ---------- state ----------
+@contextmanager
+def db():
+    c = sqlite3.connect(DB_FILE, timeout=30)
+    try:
+        with c:
+            yield c
+    finally:
+        c.close()
 
 def db_init():
-    with sqlite3.connect(DB_FILE) as c:
-        c.execute("PRAGMA journal_mode=WAL")
-        c.execute("CREATE TABLE IF NOT EXISTS creators(username TEXT PRIMARY KEY,status TEXT,updated REAL)")
-        c.execute("CREATE TABLE IF NOT EXISTS files(filename TEXT PRIMARY KEY,video_id TEXT,creator TEXT,state TEXT,remote TEXT,size INTEGER,updated REAL)")
-        c.execute("CREATE TABLE IF NOT EXISTS videos(video_id TEXT PRIMARY KEY,creator TEXT,caption TEXT,hashtags TEXT)")
+    with db() as c:
+        # Single-file journal, so the uploaded artifact is always complete.
+        c.execute("PRAGMA journal_mode=DELETE")
+    with db() as c:
+        for table, ddl in SCHEMA.items():
+            want = [col.split()[0] for col in ddl.split(",")]
+            info = c.execute(f"PRAGMA table_info({table})").fetchall()
+            have = [r[1] for r in info]
+            pk = [r[1] for r in info if r[5]]
+            if info and (have != want or pk != want[:1]):
+                log("migrating table", table, "old columns:", have)
+                c.execute(f"ALTER TABLE {table} RENAME TO {table}_old")
+                c.execute(f"CREATE TABLE {table}({ddl})")
+                common = ",".join(x for x in want if x in have)
+                if common:
+                    c.execute(f"INSERT OR IGNORE INTO {table}({common}) SELECT {common} FROM {table}_old")
+                c.execute(f"DROP TABLE {table}_old")
+            else:
+                c.execute(f"CREATE TABLE IF NOT EXISTS {table}({ddl})")
 
-def db_file(name, state, remote=None, size=None):
-    with sqlite3.connect(DB_FILE) as c:
-        c.execute("""
-            INSERT INTO files
-                (filename, video_id, creator, state, remote, size, updated)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+def db_files(records):
+    """records: (row, remote, size) tuples, written in one transaction."""
+    with db() as c:
+        c.executemany("""
+            INSERT INTO files(filename,video_id,creator,state,remote,size,updated)
+            VALUES(?,?,?,'uploaded',?,?,?)
             ON CONFLICT(filename) DO UPDATE SET
-                state = excluded.state,
-                remote = COALESCE(excluded.remote, files.remote),
-                size = COALESCE(excluded.size, files.size),
-                updated = excluded.updated
-        """, (
-            name,
-            Path(name).stem.replace("-poster", ""),
-            "",
-            state,
-            remote,
-            size,
-            time.time()
-        ))
+              video_id=excluded.video_id, creator=excluded.creator, state=excluded.state,
+              remote=excluded.remote, size=excluded.size, updated=excluded.updated
+        """, [(r["File Name"], r["video_id"], username(r["creator_path"]).lower(), remote, size, time.time())
+              for r, remote, size in records])
 
-def db_creator(name,status):
-    with sqlite3.connect(DB_FILE) as c:
-        c.execute("INSERT INTO creators VALUES(?,?,?) ON CONFLICT(username) DO UPDATE SET status=excluded.status,updated=excluded.updated",
-                  (name.lower(),status,time.time()))
+def db_creator(name, status):
+    with db() as c:
+        c.execute("""INSERT INTO creators(username,status,updated) VALUES(?,?,?)
+                     ON CONFLICT(username) DO UPDATE SET status=excluded.status,updated=excluded.updated""",
+                  (name.lower(), status, time.time()))
+
+def read_sheet(path, name):
+    b = load_workbook(path, read_only=True, data_only=True)
+    try:
+        if name not in b.sheetnames:
+            return []
+        it = b[name].iter_rows(values_only=True)
+        head = [str(x or "") for x in next(it, [])]
+        return [dict(zip(head, ["" if x is None else str(x) for x in vals])) for vals in it]
+    finally:
+        b.close()
 
 def load_xlsx():
-    if not Path(DATA_FILE).exists(): return
-    b=load_workbook(DATA_FILE,read_only=True,data_only=True)
-    if "Videos" in b.sheetnames:
-        it=list(b["Videos"].iter_rows(values_only=True))
-        if it:
-            h=[str(x or "") for x in it[0]]
-            for vals in it[1:]:
-                d=dict(zip(h,[str(x or "") for x in vals]))
-                if d.get("File Name"): rows.append({k:d.get(k,"") for k in COLS})
-    if "Creators" in b.sheetnames:
-        it=list(b["Creators"].iter_rows(values_only=True))
-        if it:
-            h=[str(x or "") for x in it[0]]
-            for vals in it[1:]:
-                d=dict(zip(h,[str(x or "") for x in vals]))
-                if d.get("username"): creators[d["username"].lower()]=d
-    b.close()
+    if not Path(DATA_FILE).exists():
+        return
+    for d in read_sheet(DATA_FILE, "Videos"):
+        if d.get("File Name"):
+            rows.append({k: d.get(k, "") for k in COLS})
+    for d in read_sheet(DATA_FILE, "Creators"):
+        if d.get("username"):
+            creators[d["username"].lower()] = d
 
 def save_xlsx():
-    # File Name is the stable unique key; uploaded/verified status takes precedence.
-    merged={}
+    # File Name is the unique key; an uploaded record takes precedence.
+    merged = {}
     for r in rows:
-        old=merged.get(r["File Name"])
-        if old and old.get("mega_account") and not r.get("mega_account"): continue
-        merged[r["File Name"]]=r
-    rows[:]=list(merged.values())
-    b=Workbook();w=b.active;w.title="Videos";w.append(COLS)
+        old = merged.get(r["File Name"])
+        if old and old.get("mega_account") and not r.get("mega_account"):
+            continue
+        merged[r["File Name"]] = r
+    rows[:] = list(merged.values())
+    total, done = {}, {}
     for r in rows:
-        w.append([ILLEGAL_CHARACTERS_RE.sub("",str(r.get(k,"")))[:32767] for k in COLS])
-    w.freeze_panes="A2"
-    c=b.create_sheet("Creators");c.append(CREATOR_COLS)
-    for x in creators.values(): c.append([x.get(k,"") for k in CREATOR_COLS])
-    c.freeze_panes="A2"
-    tmp=DATA_FILE+".tmp";b.save(tmp);os.replace(tmp,DATA_FILE)
+        u = username(r["creator_path"]).lower()
+        total.setdefault(u, set()).add(r["video_id"])
+        done[u] = done.get(u, 0) + bool(r.get("mega_account"))
+    for u, c in creators.items():
+        c["videos"], c["files_on_mega"] = str(len(total.get(u, ()))), str(done.get(u, 0))
+    b = Workbook()
+    w = b.active
+    w.title = "Videos"
+    w.append(COLS)
+    for r in rows:
+        w.append([ILLEGAL_CHARACTERS_RE.sub("", str(r.get(k, "")))[:32767] for k in COLS])
+    w.freeze_panes = "A2"
+    c = b.create_sheet("Creators")
+    c.append(CREATOR_COLS)
+    for x in creators.values():
+        c.append([x.get(k, "") for k in CREATOR_COLS])
+    c.freeze_panes = "A2"
+    tmp = DATA_FILE + ".tmp"
+    b.save(tmp)
+    os.replace(tmp, DATA_FILE)
 
-def add_creator(u):
-    if u.lower() in creators:return
-    creators[u.lower()]=dict(zip(CREATOR_COLS,[u,"queued","0","0",time.strftime("%Y-%m-%d")]))
-    db_creator(u,"queued")
+def set_creator(u, status):
+    c = creators.get(u.lower())
+    if not c:
+        c = creators[u.lower()] = dict(zip(CREATOR_COLS, [u, status, "0", "0", time.strftime("%Y-%m-%d")]))
+    c["status"] = status
+    db_creator(u, status)
 
+def wanted(r):
+    return DOWNLOAD_VIDEOS if r["File Name"].lower().endswith(".mp4") else DOWNLOAD_THUMBS
+
+def pending():
+    return [r for r in rows if not r.get("mega_account") and r.get("Status") not in SKIP and wanted(r)]
+
+def queued():
+    return [c for c in creators.values() if c.get("status") == "queued"]
+
+# ---------- RedGifs ----------
 def session():
-    s=requests.Session();s.headers.update({"User-Agent":UA,"Referer":"https://www.redgifs.com/","Origin":"https://www.redgifs.com"});return s
+    s = requests.Session()
+    s.headers.update({"User-Agent": UA, "Referer": "https://www.redgifs.com/", "Origin": "https://www.redgifs.com"})
+    return s
 
 class RG:
-    def __init__(self): self.s=session();self.token=None
+    """One shared temporary token for all threads."""
+    def __init__(self):
+        self.token = None
+        self.lock = threading.Lock()
+
     def auth(self):
-        r=self.s.get(API+"/auth/temporary",timeout=30);r.raise_for_status();self.token=r.json()["token"]
-    def get(self,path,**params):
+        with self.lock:
+            if not self.token:
+                r = session().get(API + "/auth/temporary", timeout=30)
+                r.raise_for_status()
+                self.token = r.json()["token"]
+            return self.token
+
+    def get(self, path, **params):
         for i in range(8):
-            if not self.token:self.auth()
-            r=self.s.get(API+path,params=params,timeout=45,headers={"Authorization":"Bearer "+self.token})
-            if r.status_code==401:self.token=None;continue
-            if r.status_code==429:time.sleep(min(180,15*(i+1)));continue
-            if r.status_code>=500:time.sleep(3*(i+1));continue
-            r.raise_for_status();return r.json()
+            try:
+                token = self.auth()
+                r = session().get(API + path, params=params, timeout=45,
+                                  headers={"Authorization": "Bearer " + token})
+            except requests.RequestException:
+                time.sleep(3 * (i + 1))
+                continue
+            if r.status_code == 401:
+                self.token = None
+                continue
+            if r.status_code == 429:
+                time.sleep(min(180, 15 * (i + 1)))
+                continue
+            if r.status_code >= 500:
+                time.sleep(3 * (i + 1))
+                continue
+            r.raise_for_status()
+            return r.json()
         raise RuntimeError("RedGifs API retries exhausted")
 
-def list_creator(rg,u):
-    found=[];seen=set()
-    for order in ["recent","oldest","top","trending","best","latest"]:
-        page=1;total=None
-        while not time_up():
-            d=rg.get(f"/users/{u}/search",page=page,count=80,order=order,type="g")
-            gifs=d.get("gifs") or [];total=total or d.get("total")
+rg = RG()
+
+def status_of(e):
+    return getattr(getattr(e, "response", None), "status_code", None)
+
+def list_creator(u):
+    """Returns (videos, complete)."""
+    found, seen = [], set()
+    for order in ["recent", "oldest", "top", "trending", "best", "latest"]:
+        page, total = 1, 0
+        while True:
+            if time_up():
+                return found, False
+            try:
+                d = rg.get(f"/users/{u}/search", page=page, count=80, order=order, type="g")
+            except requests.HTTPError as e:
+                if order == "recent":
+                    raise
+                log("order skipped", u, order, status_of(e))
+                break
+            gifs = d.get("gifs") or []
+            total = int(d.get("total") or total)
             for g in gifs:
-                gid=g.get("id")
+                gid = g.get("id")
                 if gid and gid.lower() not in seen:
-                    seen.add(gid.lower());found.append(g)
-                    if g.get("urls"):url_cache[gid.lower()]=g["urls"]
-            pages=d.get("pages") or 1
-            if not gifs or page>=pages or page>=100 or (total and len(found)>=int(total)):break
-            page+=1
-        if order=="recent" and (not total or int(total)<=8000):break
-    return found[:MAX_VIDEOS] if MAX_VIDEOS else found
+                    seen.add(gid.lower())
+                    found.append(g)
+                    if g.get("urls"):
+                        url_cache[gid.lower()] = g["urls"]
+            if MAX_VIDEOS and len(found) >= MAX_VIDEOS:
+                return found[:MAX_VIDEOS], True
+            pages = d.get("pages") or 1
+            if not gifs or page >= pages or page >= 100 or (total and len(found) >= total):
+                break
+            page += 1
+        if total and (len(found) >= total or (order == "recent" and total <= 8000)):
+            break
+    return found, True
+
+def discover():
+    added = 0
+    for page in range(1, 21):
+        if added >= TARGET_CREATORS or time_up():
+            break
+        try:
+            gifs = rg.get("/gifs/search", order="trending", count=80, page=page).get("gifs") or []
+        except Exception as e:
+            log("discovery failed", str(e)[:120])
+            break
+        for g in gifs:
+            u = g.get("userName")
+            if u and u.lower() not in creators and added < TARGET_CREATORS:
+                set_creator(u, "queued")
+                added += 1
+        if not gifs:
+            break
+    log("discovered", added, "new creators")
+
+def apply_inputs():
+    if RESET_HISTORY:
+        creators.clear()
+        with db() as c:
+            c.execute("DELETE FROM creators")
+            c.execute("DELETE FROM videos")
+    if DATA_MODE == "fresh":
+        # Rebuild the file list; mega_scan marks files that are already uploaded.
+        rows.clear()
+        with db() as c:
+            c.execute("DELETE FROM videos")
+        for c in list(creators.values()):
+            set_creator(c["username"], "queued")
+    if MODE == "add":
+        for c in list(creators.values()):
+            set_creator(c["username"], "queued")
+    for u in SEED:
+        if MODE != "resume" or u.lower() not in creators:
+            set_creator(u, "queued")
+    if MODE == "discover":
+        discover()
 
 def scrape():
-    rg=RG()
-    known={r["video_id"].lower() for r in rows if r.get("video_id")}
-    for c in list(creators.values()):
-        if c.get("status")!="queued" or time_up():continue
-        u=c["username"]
-        try: videos=list_creator(rg,u)
+    known = {r["File Name"].lower() for r in rows}
+    only = {u.lower() for u in SEED} if MODE == "seed" else None
+    listed = 0
+    for c in queued():
+        if time_up():
+            break
+        u = c["username"]
+        if only is not None and u.lower() not in only:
+            continue
+        try:
+            videos, complete = list_creator(u)
         except Exception as e:
-            log("creator list failed; keep queued for retry",u,str(e)[:120]);continue
+            if status_of(e) in (404, 410):
+                set_creator(u, "not found")
+            log("creator list failed", u, str(e)[:120])
+            continue
         for g in videos:
-            gid=g.get("id")
-            if not gid or gid.lower() in known:continue
-            cap=(g.get("description") or g.get("title") or "").strip()
-            tags=" ".join(sorted(set("#"+re.sub(r"\W+","",str(t).lower()) for t in (g.get("tags") or []) if t)))
-            if DOWNLOAD_VIDEOS: rows.append(dict(zip(COLS,[gid+".mp4",cap,tags,"/users/"+u,gid,"","queued"])))
-            if DOWNLOAD_THUMBS: rows.append(dict(zip(COLS,[gid+"-poster.jpg",cap,tags,"/users/"+u,gid,"","queued"])))
-            with sqlite3.connect(DB_FILE) as db: db.execute("INSERT OR IGNORE INTO videos VALUES(?,?,?,?)",(gid.lower(),u.lower(),cap,tags))
-            known.add(gid.lower())
-        c["status"]="listed";db_creator(u,"listed");save_xlsx();log(u,"listed",len(videos),"videos")
+            gid = g.get("id")
+            if not gid:
+                continue
+            cap = (g.get("description") or g.get("title") or "").strip()
+            tags = " ".join(sorted({"#" + re.sub(r"\W+", "", str(t).lower()) for t in (g.get("tags") or []) if t}))
+            names = ([gid + ".mp4"] if DOWNLOAD_VIDEOS else []) + ([gid + "-poster.jpg"] if DOWNLOAD_THUMBS else [])
+            for name in names:
+                if name.lower() not in known:
+                    rows.append(dict(zip(COLS, [name, cap, tags, "/users/" + u, gid, "", "queued", "0"])))
+                    known.add(name.lower())
+            with db() as d:
+                d.execute("INSERT OR IGNORE INTO videos(video_id,creator,caption,hashtags) VALUES(?,?,?,?)",
+                          (gid.lower(), u.lower(), cap, tags))
+        if complete:
+            set_creator(u, "listed")
+            listed += 1
+        save_xlsx()
+        log(u, "listed" if complete else "partly listed", len(videos), "videos")
+    return listed
 
-def rclone(*args,timeout=300):
-    try:return subprocess.run(["rclone",*args],capture_output=True,text=True,timeout=timeout)
-    except subprocess.TimeoutExpired:return subprocess.CompletedProcess(args,124,"","rclone timeout")
-
-def remote_size(remote,path):
-    x=rclone("lsjson",f"{remote}:{path}")
-    if x.returncode:return None
+# ---------- Mega ----------
+def rclone(*args, timeout=300):
     try:
-        d=json.loads(x.stdout)
-        if isinstance(d,list) and d and not d[0].get("IsDir"):return int(d[0].get("Size",-1))
-    except Exception:pass
+        return subprocess.run(["rclone", *args], capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(args, 124, "", "rclone timeout")
+
+def remote_size(remote, path):
+    x = rclone("lsjson", f"{remote}:{path}")
+    if x.returncode:
+        return None
+    try:
+        d = json.loads(x.stdout)
+        if isinstance(d, list) and d and not d[0].get("IsDir"):
+            return int(d[0].get("Size", -1))
+    except ValueError:
+        pass
     return None
 
-def mega_scan():
-    found={}
+def mega_mkdir():
+    # Create folders once, before parallel jobs, to avoid duplicate Mega folders.
     for remote in MEGA_REMOTES:
-        x=rclone("lsjson",f"{remote}:{MEGA_FOLDER}","-R",timeout=600)
-        if x.returncode:log("Mega scan warning",remote,x.stderr[-100:]);continue
+        x = rclone("mkdir", f"{remote}:{MEGA_FOLDER}")
+        if x.returncode:
+            log("mkdir warning", remote, x.stderr[-150:])
+
+def mega_scan():
+    found = {}
+    for remote in MEGA_REMOTES:
+        x = rclone("lsjson", f"{remote}:{MEGA_FOLDER}", "-R", "--files-only", timeout=600)
+        if x.returncode:
+            if "directory not found" not in x.stderr:
+                log("Mega scan warning", remote, x.stderr[-150:])
+            continue
         try:
             for f in json.loads(x.stdout):
-                if not f.get("IsDir"):found.setdefault(f["Name"],(remote,int(f.get("Size",-1))))
-        except Exception as e:log("Mega scan parse",str(e)[:100])
+                if int(f.get("Size", -1)) > 0:
+                    found.setdefault(f["Name"], (remote, int(f["Size"])))
+        except ValueError as e:
+            log("Mega scan parse", remote, str(e)[:100])
+    records = []
     for r in rows:
         if r["File Name"] in found:
-            remote,size=found[r["File Name"]];local=DOWNLOAD_DIR/r["File Name"]
-            if not local.exists() or local.stat().st_size==size:
-                r["mega_account"]=remote;r["Status"]="uploaded";db_file(r["File Name"],"uploaded",remote,size)
+            remote, size = found[r["File Name"]]
+            local = DOWNLOAD_DIR / r["File Name"]
+            if not local.exists() or local.stat().st_size == size:
+                r["mega_account"], r["Status"] = remote, "uploaded"
+                records.append((r, remote, size))
+    db_files(records)
 
+# ---------- download / upload ----------
 def shard(row):
-    key=(row.get("video_id") or row["File Name"]).lower()
-    return int(hashlib.sha256(key.encode()).hexdigest()[:8],16)%WORKER_COUNT
+    key = (row.get("video_id") or row["File Name"]).lower()
+    return int(hashlib.sha256(key.encode()).hexdigest()[:8], 16) % WORKER_COUNT
+
+def fail(row, status):
+    n = int(row.get("Attempts") or 0) + 1
+    row["Attempts"] = str(n)
+    row["Status"] = "failed" if n >= MAX_ATTEMPTS else status
 
 def download_one(row):
-    dest=DOWNLOAD_DIR/row["File Name"];dest.parent.mkdir(parents=True,exist_ok=True)
-    if dest.exists() and dest.stat().st_size>0:return True
-    tmp=Path(str(dest)+".part");tmp.unlink(missing_ok=True)
-    sess=session();urls=url_cache.get(row["video_id"].lower())
+    dest = DOWNLOAD_DIR / row["File Name"]
+    if dest.exists() and dest.stat().st_size > 0:
+        return True
+    tmp = Path(str(dest) + ".part")
+    vid = row["video_id"].lower()
+    urls = url_cache.get(vid)
+    status = "download_failed"
     for attempt in range(4):
         try:
             if not urls:
-                g=RG().get("/gifs/"+row["video_id"].lower()).get("gif",{});urls=g.get("urls") or {}
-            url=(urls.get("hd") or urls.get("sd")) if row["File Name"].lower().endswith(".mp4") else (urls.get("poster") or urls.get("thumbnail"))
-            if not url:row["Status"]="missing_url";return False
-            with sess.get(url,stream=True,timeout=(30,180)) as r:
-                if r.status_code==429:time.sleep(25*(attempt+1));continue
+                urls = rg.get("/gifs/" + vid).get("gif", {}).get("urls") or {}
+            if row["File Name"].lower().endswith(".mp4"):
+                url = urls.get("hd") or urls.get("sd")
+            else:
+                url = urls.get("poster") or urls.get("thumbnail")
+            if not url:
+                status = "missing_url"
+                break
+            with session().get(url, stream=True, timeout=(30, 180)) as r:
+                if r.status_code == 429:
+                    time.sleep(25 * (attempt + 1))
+                    continue
                 r.raise_for_status()
-                with open(tmp,"wb") as f:
-                    for chunk in r.iter_content(1024*1024):
-                        if chunk:f.write(chunk)
-            if tmp.stat().st_size<=0:raise RuntimeError("empty download")
-            os.replace(tmp,dest);row["Status"]="downloaded";return True
+                with open(tmp, "wb") as f:
+                    for chunk in r.iter_content(1024 * 1024):
+                        if chunk:
+                            f.write(chunk)
+            if tmp.stat().st_size <= 0:
+                raise RuntimeError("empty download")
+            os.replace(tmp, dest)
+            row["Status"] = "downloaded"
+            return True
         except Exception as e:
-            log("download retry",row["File Name"],attempt+1,str(e)[:90]);tmp.unlink(missing_ok=True);urls=None;time.sleep(2**attempt)
-    row["Status"]="download_failed";return False
+            tmp.unlink(missing_ok=True)
+            if status_of(e) in (404, 410):
+                row["Status"] = "gone"
+                return False
+            log("download retry", row["File Name"], attempt + 1, str(e)[:90])
+            urls = None
+            time.sleep(2 ** attempt)
+    fail(row, status)
+    return False
 
 def upload_one(path):
-    size=path.stat().st_size
+    size = path.stat().st_size
+    target = f"{MEGA_FOLDER}/{path.name}"
     for remote in MEGA_REMOTES:
-        old=remote_size(remote,f"{MEGA_FOLDER}/{path.name}")
-        if old==size:return remote,size
-    # Round-robin stable choice; rclone Mega reports quota errors and next remote is tried.
-    for remote in MEGA_REMOTES:
-        x=rclone("copyto",str(path),f"{remote}:{MEGA_FOLDER}/{path.name}","--retries","3","--low-level-retries","6",timeout=1200)
+        x = rclone("copyto", str(path), f"{remote}:{target}",
+                   "--retries", "3", "--low-level-retries", "6", timeout=1200)
         if x.returncode:
-            log("upload failed; trying another remote",path.name,remote,x.stderr[-120:]);continue
-        if remote_size(remote,f"{MEGA_FOLDER}/{path.name}")==size:return remote,size
-        log("upload verify mismatch",path.name,remote)
-    return None,None
+            log("upload failed; trying another remote", path.name, remote, x.stderr[-120:])
+            continue
+        if remote_size(remote, target) == size:
+            return remote, size
+        log("upload verify mismatch", path.name, remote)
+    return None, None
 
 def work():
-    DOWNLOAD_DIR.mkdir(parents=True,exist_ok=True)
-    todo=[r for r in rows if not r.get("mega_account") and r.get("Status") not in ("gone","not found")
-          and ((DOWNLOAD_VIDEOS and r["File Name"].lower().endswith(".mp4")) or
-               (DOWNLOAD_THUMBS and not r["File Name"].lower().endswith(".mp4")))]
-    if WORKER_COUNT>1:todo=[r for r in todo if shard(r)==WORKER_INDEX]
-    log("worker",WORKER_INDEX,"/",WORKER_COUNT,"pending shard",len(todo))
-    for start in range(0,len(todo),BATCH):
-        if time_up():break
-        batch=todo[start:start+BATCH]
-        with ThreadPoolExecutor(max_workers=min(WORKERS,len(batch) or 1)) as pool:
-            fut={pool.submit(download_one,r):r for r in batch}
+    DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    todo = [r for r in pending() if WORKER_COUNT == 1 or shard(r) == WORKER_INDEX]
+    log("worker", WORKER_INDEX, "/", WORKER_COUNT, "pending shard", len(todo))
+    for start in range(0, len(todo), BATCH):
+        if time_up():
+            break
+        batch = todo[start:start + BATCH]
+        with ThreadPoolExecutor(max_workers=min(WORKERS, len(batch))) as pool:
+            fut = {pool.submit(download_one, r): r for r in batch}
             for f in as_completed(fut):
-                try:f.result()
-                except Exception as e:log("download worker exception",str(e)[:100])
+                try:
+                    f.result()
+                except Exception as e:
+                    log("download worker exception", str(e)[:100])
+                    fail(fut[f], "download_failed")
         for r in batch:
-            p=DOWNLOAD_DIR/r["File Name"]
-            if not p.is_file() or p.stat().st_size<=0 or r.get("mega_account"):continue
-            remote,size=upload_one(p)
+            p = DOWNLOAD_DIR / r["File Name"]
+            if time_up() or not p.is_file() or p.stat().st_size <= 0:
+                continue
+            remote, size = upload_one(p)
             if remote:
-                r["mega_account"]=remote;r["Status"]="uploaded";db_file(r["File Name"],"uploaded",remote,size)
-            else:r["Status"]="downloaded_upload_pending"
+                r["mega_account"], r["Status"] = remote, "uploaded"
+                db_files([(r, remote, size)])
+            else:
+                # Not counted as an attempt: full storage must not discard files.
+                r["Status"] = "downloaded_upload_pending"
+            p.unlink()  # keep the runner disk from filling up
         save_xlsx()
-        log("worker batch saved",start//BATCH+1)
+        log("worker batch saved", start // BATCH + 1)
 
 def merge_workers(paths):
-    # Preserve prepared rows and only accept worker upload records after exact Mega verification.
-    base={r["File Name"]:r for r in rows}
+    base = {r["File Name"]: r for r in rows}
+    before = sum(bool(r.get("mega_account")) for r in rows)
     for p in paths:
-        if not Path(p).exists():continue
+        if not Path(p).exists():
+            continue
         try:
-            b=load_workbook(p,read_only=True,data_only=True);tab=list(b["Videos"].iter_rows(values_only=True));b.close()
-            if not tab:continue
-            h=[str(x or "") for x in tab[0]]
-            for vals in tab[1:]:
-                d=dict(zip(h,[str(x or "") for x in vals]));name=d.get("File Name","")
-                if not name:continue
-                old=base.get(name)
-                if old is None:old={k:d.get(k,"") for k in COLS};base[name]=old
-                if d.get("mega_account") and d.get("Status")=="uploaded":
-                    old["mega_account"]=d["mega_account"];old["Status"]="uploaded"
-        except Exception as e:log("merge skipped",p,str(e)[:100])
-    rows[:]=list(base.values());mega_scan();save_xlsx()
+            for d in read_sheet(p, "Videos"):
+                old = base.get(d.get("File Name"))
+                if old is None or old.get("mega_account"):
+                    continue
+                uploaded = d.get("Status") == "uploaded" and d.get("mega_account")
+                newer = int(d.get("Attempts") or 0) > int(old.get("Attempts") or 0)
+                if uploaded or newer or d.get("Status") in ("gone", "downloaded_upload_pending"):
+                    for k in ("mega_account", "Status", "Attempts"):
+                        old[k] = d.get(k, "")
+        except Exception as e:
+            log("merge skipped", p, str(e)[:100])
+    mega_scan()
+    save_xlsx()
+    return sum(bool(r.get("mega_account")) for r in rows) - before
+
+def report():
+    output("pending", len(pending()))
+    output("queued", len(queued()))
+    log("pending files", len(pending()), "| queued creators", len(queued()),
+        "| failed files", sum(r.get("Status") == "failed" for r in rows))
 
 def main():
-    db_init();load_xlsx()
-    for u in SEED:add_creator(u)
-    save_xlsx()
+    db_init()
+    load_xlsx()
     if "--merge" in sys.argv:
-        merge_workers(sys.argv[sys.argv.index("--merge")+1:]);return
-    if "--prepare" in sys.argv:
-        scrape();mega_scan();save_xlsx();output("pending",str(sum(not r.get("mega_account") for r in rows)));return
-    if "--worker" in sys.argv:
-        mega_scan();work();mega_scan();save_xlsx()
+        output("uploaded", merge_workers(sys.argv[sys.argv.index("--merge") + 1:]))
+    elif "--worker" in sys.argv:
+        mega_scan()
+        work()
+        save_xlsx()
     else:
-        scrape();mega_scan();work();mega_scan();save_xlsx()
-    pending_count=sum(not r.get("mega_account") and r.get("Status") not in ("gone","not found") for r in rows)
-    queued=sum(c.get("status")=="queued" for c in creators.values())
-    # Continue on timeout too; final workflow controls bounded crash recovery separately.
-    output("continue","true" if pending_count or queued else "false")
-    output("pending",str(pending_count))
+        apply_inputs()
+        mega_mkdir()
+        output("listed", scrape())
+        mega_scan()
+        if "--prepare" not in sys.argv:
+            work()
+            mega_scan()
+        save_xlsx()
+    report()
 
-if __name__=="__main__":main()
+if __name__ == "__main__":
+    main()

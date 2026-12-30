@@ -51,19 +51,26 @@ def output(k,v):
 
 def log(*a): print(*a,flush=True)
 
-def db_init():
+def db_file(name, state, remote=None, size=None):
     with sqlite3.connect(DB_FILE) as c:
-        c.execute("PRAGMA journal_mode=WAL")
-        c.execute("CREATE TABLE IF NOT EXISTS creators(username TEXT PRIMARY KEY,status TEXT,updated REAL)")
-        c.execute("CREATE TABLE IF NOT EXISTS files(filename TEXT PRIMARY KEY,video_id TEXT,creator TEXT,state TEXT,remote TEXT,size INTEGER,updated REAL)")
-        c.execute("CREATE TABLE IF NOT EXISTS videos(video_id TEXT PRIMARY KEY,creator TEXT,caption TEXT,hashtags TEXT)")
-
-def db_file(name,state,remote=None,size=None):
-    with sqlite3.connect(DB_FILE) as c:
-        c.execute("""INSERT INTO files VALUES(?,?,?,?,?,?,?) ON CONFLICT(filename) DO UPDATE SET
-          state=excluded.state,remote=COALESCE(excluded.remote,files.remote),
-          size=COALESCE(excluded.size,files.size),updated=excluded.updated""",
-          (name,Path(name).stem.replace("-poster",""),"",state,remote,size,time.time()))
+        c.execute("""
+            INSERT INTO files
+                (filename, video_id, creator, state, remote, size, updated)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(filename) DO UPDATE SET
+                state = excluded.state,
+                remote = COALESCE(excluded.remote, files.remote),
+                size = COALESCE(excluded.size, files.size),
+                updated = excluded.updated
+        """, (
+            name,
+            Path(name).stem.replace("-poster", ""),
+            "",
+            state,
+            remote,
+            size,
+            time.time()
+        ))
 
 def db_creator(name,status):
     with sqlite3.connect(DB_FILE) as c:

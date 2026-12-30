@@ -40,6 +40,8 @@ WORKER_INDEX = int(os.getenv("WORKER_INDEX", "0"))
 WORKER_COUNT = max(1, int(os.getenv("WORKER_COUNT", "1")))
 MAX_ATTEMPTS = max(1, int(os.getenv("MAX_ATTEMPTS", "3")))
 START = time.monotonic()
+CLEAN_FOLDERS = [x.strip().strip("/") for x in os.getenv("CLEAN_FOLDERS", "").split(",") if x.strip()]
+CLEAN_THEN = os.getenv("CLEAN_THEN", "stop").lower()     # stop | continue
 
 COLS = ["File Name", "Caption", "Hashtags", "creator_path", "video_id", "mega_account", "Status", "Attempts"]
 CREATOR_COLS = ["username", "status", "videos", "files_on_mega", "first_added"]
@@ -369,6 +371,40 @@ def mega_mkdir():
         if x.returncode:
             log("mkdir warning", remote, x.stderr[-150:])
 
+def clean_mega():
+    """Permanently delete CLEAN_FOLDERS on every remote, then empty each trash."""
+    if not MEGA_REMOTES:
+        raise RuntimeError("cleanup requested but no Mega remotes are configured")
+    bad = [f for f in CLEAN_FOLDERS if not f or ":" in f or any(x in (".", "..", "") for x in f.split("/"))]
+    if bad:
+        raise ValueError(f"unsafe cleanup folder names: {bad}")
+    errors = []
+    for remote in MEGA_REMOTES:
+        for folder in CLEAN_FOLDERS:
+            # Mega allows several folders with one name, so purge until none is left.
+            for _ in range(10):
+                x = rclone("purge", f"{remote}:{folder}", "--mega-hard-delete", timeout=1800)
+                if x.returncode:
+                    break
+                log("deleted", f"{remote}:{folder}")
+            if not x.returncode:
+                errors.append(f"{remote}:{folder} still exists after 10 purges")
+            elif "directory not found" not in x.stderr:
+                errors.append(f"purge {remote}:{folder}: {x.stderr[-150:]}")
+        x = rclone("cleanup", f"{remote}:", timeout=1800)
+        if x.returncode:
+            errors.append(f"empty trash {remote}: {x.stderr[-150:]}")
+        else:
+            log("trash emptied", remote)
+    if errors:
+        raise RuntimeError("cleanup incomplete:\n" + "\n".join(errors))
+    # If the upload folder was deleted, its file records are no longer true.
+    if any(MEGA_FOLDER == f or MEGA_FOLDER.startswith(f + "/") for f in CLEAN_FOLDERS):
+        rows.clear()
+        with db() as c:
+            c.execute("DELETE FROM files")
+            c.execute("DELETE FROM videos")
+
 def mega_scan():
     found = {}
     for remote in MEGA_REMOTES:
@@ -529,7 +565,15 @@ def main():
         mega_scan()
         work()
         save_xlsx()
+    elif CLEAN_FOLDERS and CLEAN_THEN != "continue":
+        clean_mega()
+        save_xlsx()
+        output("listed", 0)
+        output("pending", 0)
+        return
     else:
+        if CLEAN_FOLDERS:
+            clean_mega()
         apply_inputs()
         mega_mkdir()
         output("listed", scrape())

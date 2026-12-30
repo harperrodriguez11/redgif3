@@ -1,16 +1,15 @@
-
 name: scrape
 
 on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "add (new usernames + all known) | discover | seed"
+        description: "add (new + recheck all known) | discover | seed (only these) | resume"
         type: choice
-        options: ["add", "discover", "seed"]
+        options: ["add", "discover", "seed", "resume"]
         default: "add"
       data_mode:
-        description: "append = resume existing data | fresh = rebuild file list"
+        description: "append = keep existing data | fresh = rebuild file list"
         type: choice
         options: ["append", "fresh"]
         default: "append"
@@ -19,7 +18,7 @@ on:
         type: string
         default: ""
       target_creators:
-        description: "Creators to discover"
+        description: "Creators to discover (discover mode)"
         type: number
         default: 5
       max_videos:
@@ -27,7 +26,7 @@ on:
         type: number
         default: 0
       parallel_jobs:
-        description: "Parallel download/upload worker jobs (1–12)"
+        description: "Parallel download/upload worker jobs (1-12)"
         type: number
         default: 4
       download_videos:
@@ -40,17 +39,13 @@ on:
         type: choice
         options: ["1", "0"]
         default: "1"
-      clean_folders:
-        description: "Optional explicit cleanup folders (avoid unless intended)"
-        type: string
-        default: ""
       reset_history:
         description: "Forget creator history (1 = reset)"
         type: choice
         options: ["0", "1"]
         default: "0"
       chain:
-        description: "Automatic continuation counter"
+        description: "Automatic continuation counter (run.stalls)"
         type: string
         default: "0.0"
 
@@ -62,25 +57,27 @@ concurrency:
   group: redgifs-scrape-state
   cancel-in-progress: false
 
+env:
+  MEGA_FOLDER: redgif
+  DOWNLOAD_VIDEOS: ${{ inputs.download_videos }}
+  DOWNLOAD_THUMBS: ${{ inputs.download_thumbs }}
+
 jobs:
   prepare:
     runs-on: ubuntu-latest
     timeout-minutes: 360
     outputs:
       pending: ${{ steps.prep.outputs.pending }}
-      continue: ${{ steps.prep.outputs.continue }}
+      listed: ${{ steps.prep.outputs.listed }}
       jobs: ${{ steps.count.outputs.jobs }}
       matrix: ${{ steps.count.outputs.matrix }}
-
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: requirements.txt
-
       - run: pip install -r requirements.txt
 
       - name: Install rclone and configure Mega
@@ -94,7 +91,6 @@ jobs:
           printf '%s\n' "$RCLONE_CONF" > ~/.config/rclone/rclone.conf
           chmod 600 ~/.config/rclone/rclone.conf
           echo "MEGA_REMOTES=$(rclone listremotes | sed 's/:$//' | paste -sd, -)" >> "$GITHUB_ENV"
-          echo "MEGA_FOLDER=redgif" >> "$GITHUB_ENV"
 
       - name: Restore durable checkpoint
         env:
@@ -105,10 +101,10 @@ jobs:
             --jq '[.artifacts[] | select(.expired | not)] | sort_by(.created_at) | last | .id // empty')
           if [ -n "$ID" ]; then
             gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ID/zip" > "$RUNNER_TEMP/checkpoint.zip"
-            unzip -o "$RUNNER_TEMP/checkpoint.zip" redgif_data.xlsx redgif_state.sqlite || true
+            unzip -o "$RUNNER_TEMP/checkpoint.zip"
           fi
 
-      - name: Prepare list and checkpoint
+      - name: Prepare list
         id: prep
         env:
           MODE: ${{ inputs.mode }}
@@ -116,13 +112,8 @@ jobs:
           SEED: ${{ inputs.seed }}
           TARGET_CREATORS: ${{ inputs.target_creators }}
           MAX_VIDEOS: ${{ inputs.max_videos }}
-          DOWNLOAD_VIDEOS: ${{ inputs.download_videos }}
-          DOWNLOAD_THUMBS: ${{ inputs.download_thumbs }}
           RESET_HISTORY: ${{ inputs.reset_history }}
-          CLEAN_FOLDERS: ${{ inputs.clean_folders }}
-          MEGA_REMOTES: ${{ env.MEGA_REMOTES }}
-          MEGA_FOLDER: redgif
-          RUN_MINUTES: "320"
+          RUN_MINUTES: "300"
         run: python scrape.py --prepare
 
       - name: Calculate worker matrix
@@ -135,11 +126,8 @@ jobs:
           [[ "$N" =~ ^[0-9]+$ ]] || N=4
           [ "$N" -ge 1 ] || N=1
           [ "$N" -le 12 ] || N=12
-
           echo "jobs=$N" >> "$GITHUB_OUTPUT"
-
-          MATRIX=$(python -c 'import json,sys; print(json.dumps(list(range(int(sys.argv[1])))))' "$N")
-          echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
+          echo "matrix=$(seq 0 $((N-1)) | jq -cs .)" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -148,9 +136,9 @@ jobs:
             redgif_data.xlsx
             redgif_state.sqlite
           retention-days: 3
+          overwrite: true
 
       - uses: actions/upload-artifact@v4
-        if: always()
         with:
           name: redgif-checkpoint
           path: |
@@ -161,25 +149,20 @@ jobs:
 
   workers:
     needs: prepare
-    if: needs.prepare.result == 'success' && needs.prepare.outputs.pending != '0'
+    if: needs.prepare.outputs.pending != '0'
     runs-on: ubuntu-latest
     timeout-minutes: 360
-
     strategy:
       fail-fast: false
-      max-parallel: ${{ needs.prepare.outputs.jobs }}
       matrix:
         worker: ${{ fromJson(needs.prepare.outputs.matrix) }}
-
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: requirements.txt
-
       - run: pip install -r requirements.txt
 
       - name: Install rclone and configure Mega
@@ -192,7 +175,6 @@ jobs:
           printf '%s\n' "$RCLONE_CONF" > ~/.config/rclone/rclone.conf
           chmod 600 ~/.config/rclone/rclone.conf
           echo "MEGA_REMOTES=$(rclone listremotes | sed 's/:$//' | paste -sd, -)" >> "$GITHUB_ENV"
-          echo "MEGA_FOLDER=redgif" >> "$GITHUB_ENV"
 
       - uses: actions/download-artifact@v4
         with:
@@ -202,13 +184,9 @@ jobs:
         env:
           WORKER_INDEX: ${{ matrix.worker }}
           WORKER_COUNT: ${{ needs.prepare.outputs.jobs }}
-          MEGA_REMOTES: ${{ env.MEGA_REMOTES }}
-          MEGA_FOLDER: redgif
-          DOWNLOAD_WORKERS: "12"
+          DOWNLOAD_WORKERS: "8"
           BATCH: "20"
-          RUN_MINUTES: "320"
-          DOWNLOAD_VIDEOS: ${{ inputs.download_videos }}
-          DOWNLOAD_THUMBS: ${{ inputs.download_thumbs }}
+          RUN_MINUTES: "300"
         run: python scrape.py --worker
 
       - uses: actions/upload-artifact@v4
@@ -223,19 +201,16 @@ jobs:
 
   merge:
     needs: [prepare, workers]
-    if: always() && needs.prepare.result == 'success'
+    if: ${{ !cancelled() && needs.prepare.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
-
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: requirements.txt
-
       - run: pip install -r requirements.txt
 
       - name: Install rclone and configure Mega
@@ -248,34 +223,24 @@ jobs:
           printf '%s\n' "$RCLONE_CONF" > ~/.config/rclone/rclone.conf
           chmod 600 ~/.config/rclone/rclone.conf
           echo "MEGA_REMOTES=$(rclone listremotes | sed 's/:$//' | paste -sd, -)" >> "$GITHUB_ENV"
-          echo "MEGA_FOLDER=redgif" >> "$GITHUB_ENV"
 
       - uses: actions/download-artifact@v4
         with:
           name: redgif-prepared
-          path: prepared
 
-      - name: Download worker artifacts
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          mkdir -p worker-artifacts
-          N=${{ needs.prepare.outputs.jobs }}
-          for i in $(seq 0 $((N-1))); do
-            gh run download "$GITHUB_RUN_ID" -n "redgif-worker-$i" -D "worker-artifacts/$i" || echo "Worker $i artifact unavailable"
-          done
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: redgif-worker-*
+          path: worker-artifacts
 
       - name: Merge statuses and reconcile remote uploads
-        env:
-          MEGA_REMOTES: ${{ env.MEGA_REMOTES }}
-          MEGA_FOLDER: redgif
+        id: merge
         run: |
-          cp prepared/redgif_data.xlsx redgif_data.xlsx
-          [ ! -f prepared/redgif_state.sqlite ] || cp prepared/redgif_state.sqlite redgif_state.sqlite
-          python scrape.py --merge worker-artifacts/*/redgif_data.xlsx
+          mkdir -p worker-artifacts
+          python scrape.py --merge $(find worker-artifacts -name redgif_data.xlsx)
 
       - uses: actions/upload-artifact@v4
-        if: always()
         with:
           name: redgif-checkpoint
           path: |
@@ -284,37 +249,36 @@ jobs:
           retention-days: 90
           overwrite: true
 
-      - name: Auto continue if queue still has pending work
-        if: success()
+      - name: Auto continue if work remains
         env:
           GH_TOKEN: ${{ github.token }}
           INPUTS: ${{ toJSON(inputs) }}
           CHAIN: ${{ inputs.chain }}
+          PENDING: ${{ steps.merge.outputs.pending }}
+          QUEUED: ${{ steps.merge.outputs.queued }}
+          UPLOADED: ${{ steps.merge.outputs.uploaded }}
+          LISTED: ${{ needs.prepare.outputs.listed }}
+          MODE: ${{ inputs.mode }}
         run: |
           set -euo pipefail
-
-          PENDING=$(python - <<'PY'
-          from openpyxl import load_workbook
-          b=load_workbook("redgif_data.xlsx",read_only=True,data_only=True)
-          s=b["Videos"]
-          h=[c.value for c in next(s.iter_rows())]
-          i=h.index("mega_account")
-          j=h.index("Status")
-          n=sum(1 for row in s.iter_rows(min_row=2,values_only=True)
-                if not row[i] and row[j] not in ("gone","not found"))
-          print(n)
-          PY
-          )
-
-          if [ "$PENDING" -gt 0 ]; then
-            RUN=${CHAIN%%.*}
-            RUN=${RUN:-0}
-            CRASHES=0
-            case "$CHAIN" in *.*) CRASHES=${CHAIN#*.};; esac
-
-            echo "$INPUTS" | jq --arg chain "$((RUN+1)).$CRASHES" \
-              '.chain=$chain | .data_mode="append" | .reset_history="0"' |
-              gh workflow run "$GITHUB_WORKFLOW" --ref "$GITHUB_REF_NAME" --json
-          else
-            echo "Queue complete: all listed rows are uploaded or marked skipped."
+          # seed mode leaves other queued creators alone on purpose
+          [ "$MODE" != "seed" ] || QUEUED=0
+          if [ "$PENDING" -eq 0 ] && [ "$QUEUED" -eq 0 ]; then
+            echo "Queue complete."; exit 0
           fi
+          RUN=${CHAIN%%.*}; RUN=${RUN:-0}
+          STALLS=0
+          case "$CHAIN" in *.*) STALLS=${CHAIN#*.};; esac
+          if [ "$UPLOADED" -gt 0 ] || [ "$LISTED" -gt 0 ]; then STALLS=0; else STALLS=$((STALLS+1)); fi
+          if [ "$STALLS" -ge 3 ]; then
+            echo "::error::3 runs in a row made no progress (check Mega space and logs)."; exit 1
+          fi
+          if [ "$RUN" -ge 30 ]; then
+            echo "::warning::Reached 30 chained runs; start manually to continue."; exit 0
+          fi
+          NEXT_MODE=resume
+          [ "$MODE" != "seed" ] || NEXT_MODE=seed
+          echo "$INPUTS" | jq --arg chain "$((RUN+1)).$STALLS" --arg mode "$NEXT_MODE" \
+            '.chain=$chain | .mode=$mode | .data_mode="append" | .reset_history="0"
+             | map_values(tostring)' |
+            gh workflow run "$GITHUB_WORKFLOW" --ref "$GITHUB_REF_NAME" --json

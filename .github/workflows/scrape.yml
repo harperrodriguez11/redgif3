@@ -44,6 +44,15 @@ on:
         type: choice
         options: ["0", "1"]
         default: "0"
+      clean_folders:
+        description: "PERMANENTLY delete these folders on ALL Mega accounts and empty trash (comma-separated)"
+        type: string
+        default: ""
+      clean_then:
+        description: "After cleanup: stop, or continue scraping"
+        type: choice
+        options: ["stop", "continue"]
+        default: "stop"
       chain:
         description: "Automatic continuation counter (run.stalls)"
         type: string
@@ -113,6 +122,8 @@ jobs:
           TARGET_CREATORS: ${{ inputs.target_creators }}
           MAX_VIDEOS: ${{ inputs.max_videos }}
           RESET_HISTORY: ${{ inputs.reset_history }}
+          CLEAN_FOLDERS: ${{ inputs.clean_folders }}
+          CLEAN_THEN: ${{ inputs.clean_then }}
           RUN_MINUTES: "300"
         run: python scrape.py --prepare
 
@@ -250,6 +261,7 @@ jobs:
           overwrite: true
 
       - name: Auto continue if work remains
+        if: inputs.clean_folders == '' || inputs.clean_then == 'continue'
         env:
           GH_TOKEN: ${{ github.token }}
           INPUTS: ${{ toJSON(inputs) }}
@@ -279,6 +291,6 @@ jobs:
           NEXT_MODE=resume
           [ "$MODE" != "seed" ] || NEXT_MODE=seed
           echo "$INPUTS" | jq --arg chain "$((RUN+1)).$STALLS" --arg mode "$NEXT_MODE" \
-            '.chain=$chain | .mode=$mode | .data_mode="append" | .reset_history="0"
+            '.chain=$chain | .mode=$mode | .data_mode="append" | .reset_history="0" | .clean_folders=""
              | map_values(tostring)' |
             gh workflow run "$GITHUB_WORKFLOW" --ref "$GITHUB_REF_NAME" --json
